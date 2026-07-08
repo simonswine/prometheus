@@ -1508,7 +1508,7 @@ func BenchmarkHead_Truncate(b *testing.B) {
 
 			allSeries[i] = labels.FromStrings(append(nameValues, "first", "a", "second", "a", "third", "a")...)
 			s, _, _ := h.getOrCreate(allSeries[i].Hash(), allSeries[i], false)
-			s.mmappedChunks = []*mmappedChunk{
+			s.mmappedChunks = []mmappedChunk{
 				{minTime: 1000 * int64(i/churn), maxTime: 999 + 1000*int64(i/churn)},
 			}
 		}
@@ -1546,32 +1546,32 @@ func TestHead_Truncate(t *testing.T) {
 	s3, _, _ := h.getOrCreate(3, labels.FromStrings("a", "1", "b", "2"), false)
 	s4, _, _ := h.getOrCreate(4, labels.FromStrings("a", "2", "b", "2", "c", "1"), false)
 
-	s1.mmappedChunks = []*mmappedChunk{
+	s1.mmappedChunks = []mmappedChunk{
 		{minTime: 0, maxTime: 999},
 		{minTime: 1000, maxTime: 1999},
 		{minTime: 2000, maxTime: 2999},
 	}
-	s2.mmappedChunks = []*mmappedChunk{
+	s2.mmappedChunks = []mmappedChunk{
 		{minTime: 1000, maxTime: 1999},
 		{minTime: 2000, maxTime: 2999},
 		{minTime: 3000, maxTime: 3999},
 	}
-	s3.mmappedChunks = []*mmappedChunk{
+	s3.mmappedChunks = []mmappedChunk{
 		{minTime: 0, maxTime: 999},
 		{minTime: 1000, maxTime: 1999},
 	}
-	s4.mmappedChunks = []*mmappedChunk{}
+	s4.mmappedChunks = []mmappedChunk{}
 
 	// Truncation need not be aligned.
 	require.NoError(t, h.Truncate(1))
 
 	require.NoError(t, h.Truncate(2000))
 
-	require.Equal(t, []*mmappedChunk{
+	require.Equal(t, []mmappedChunk{
 		{minTime: 2000, maxTime: 2999},
 	}, h.series.getByID(s1.ref).mmappedChunks)
 
-	require.Equal(t, []*mmappedChunk{
+	require.Equal(t, []mmappedChunk{
 		{minTime: 2000, maxTime: 2999},
 		{minTime: 3000, maxTime: 3999},
 	}, h.series.getByID(s2.ref).mmappedChunks)
@@ -4605,11 +4605,10 @@ func TestHistogramInWALAndMmapChunk(t *testing.T) {
 	// There should be 20 mmap chunks in s1.
 	ms := head.series.getByHash(s1.Hash(), s1)
 	require.Len(t, ms.mmappedChunks, 25)
-	expMmapChunks := make([]*mmappedChunk, 0, 20)
+	expMmapChunks := make([]mmappedChunk, 0, 20)
 	for _, mmap := range ms.mmappedChunks {
 		require.Positive(t, mmap.numSamples)
-		cpy := *mmap
-		expMmapChunks = append(expMmapChunks, &cpy)
+		expMmapChunks = append(expMmapChunks, mmap)
 	}
 	expHeadChunkSamples := ms.headChunks.chunk.NumSamples()
 	require.Positive(t, expHeadChunkSamples)
@@ -6193,7 +6192,7 @@ func testOOOMmapReplay(t *testing.T, scenario sampleTypeScenario) {
 		require.Equal(t, int(m.numSamples), chk.NumSamples())
 	}
 
-	expMmapChunks := make([]*mmappedChunk, 3)
+	expMmapChunks := make([]mmappedChunk, 3)
 	copy(expMmapChunks, ms.ooo.oooMmappedChunks)
 
 	// Restart head.
@@ -6221,7 +6220,7 @@ func testOOOMmapReplay(t *testing.T, scenario sampleTypeScenario) {
 		require.Equal(t, int(m.numSamples), chk.NumSamples())
 	}
 
-	actMmapChunks := make([]*mmappedChunk, len(expMmapChunks))
+	actMmapChunks := make([]mmappedChunk, len(expMmapChunks))
 	copy(actMmapChunks, ms.ooo.oooMmappedChunks)
 
 	require.Equal(t, expMmapChunks, actMmapChunks)
@@ -6353,7 +6352,7 @@ func TestHeadInit_DiscardChunksWithUnsupportedEncoding(t *testing.T) {
 	require.NotNil(t, series, "should return the series we created above")
 
 	series.mmapChunks(h.chunkDiskMapper)
-	expChunks := make([]*mmappedChunk, len(series.mmappedChunks))
+	expChunks := make([]mmappedChunk, len(series.mmappedChunks))
 	copy(expChunks, series.mmappedChunks)
 
 	require.NoError(t, h.Close())

@@ -767,8 +767,8 @@ func (h *Head) Init(minValidTime int64) error {
 
 	mmapChunkReplayStart := time.Now()
 	var (
-		mmappedChunks    map[chunks.HeadSeriesRef][]*mmappedChunk
-		oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk
+		mmappedChunks    map[chunks.HeadSeriesRef][]mmappedChunk
+		oooMmappedChunks map[chunks.HeadSeriesRef][]mmappedChunk
 		lastMmapRef      chunks.ChunkDiskMapperRef
 		err              error
 
@@ -957,9 +957,9 @@ func (h *Head) Init(minValidTime int64) error {
 	return nil
 }
 
-func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) (map[chunks.HeadSeriesRef][]*mmappedChunk, map[chunks.HeadSeriesRef][]*mmappedChunk, chunks.ChunkDiskMapperRef, error) {
-	mmappedChunks := map[chunks.HeadSeriesRef][]*mmappedChunk{}
-	oooMmappedChunks := map[chunks.HeadSeriesRef][]*mmappedChunk{}
+func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) (map[chunks.HeadSeriesRef][]mmappedChunk, map[chunks.HeadSeriesRef][]mmappedChunk, chunks.ChunkDiskMapperRef, error) {
+	mmappedChunks := map[chunks.HeadSeriesRef][]mmappedChunk{}
+	oooMmappedChunks := map[chunks.HeadSeriesRef][]mmappedChunk{}
 	var lastRef, secondLastRef chunks.ChunkDiskMapperRef
 	if err := h.chunkDiskMapper.IterateAllChunks(func(seriesRef chunks.HeadSeriesRef, chunkRef chunks.ChunkDiskMapperRef, mint, maxt int64, numSamples uint16, encoding chunkenc.Encoding, isOOO bool) error {
 		secondLastRef = lastRef
@@ -977,7 +977,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 
 		if isOOO {
 			if !ok {
-				oooMmappedChunks[seriesRef] = append(oooMmappedChunks[seriesRef], &mmappedChunk{
+				oooMmappedChunks[seriesRef] = append(oooMmappedChunks[seriesRef], mmappedChunk{
 					ref:        chunkRef,
 					minTime:    mint,
 					maxTime:    maxt,
@@ -993,7 +993,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 				ms.ooo = &memSeriesOOOFields{}
 			}
 
-			ms.ooo.oooMmappedChunks = append(ms.ooo.oooMmappedChunks, &mmappedChunk{
+			ms.ooo.oooMmappedChunks = append(ms.ooo.oooMmappedChunks, mmappedChunk{
 				ref:        chunkRef,
 				minTime:    mint,
 				maxTime:    maxt,
@@ -1011,7 +1011,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 				return fmt.Errorf("out of sequence m-mapped chunk for series ref %d, last chunk: [%d, %d], new: [%d, %d]",
 					seriesRef, slice[len(slice)-1].minTime, slice[len(slice)-1].maxTime, mint, maxt)
 			}
-			slice = append(slice, &mmappedChunk{
+			slice = append(slice, mmappedChunk{
 				ref:        chunkRef,
 				minTime:    mint,
 				maxTime:    maxt,
@@ -1030,7 +1030,7 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 
 		h.metrics.chunks.Inc()
 		h.metrics.chunksCreated.Inc()
-		ms.mmappedChunks = append(ms.mmappedChunks, &mmappedChunk{
+		ms.mmappedChunks = append(ms.mmappedChunks, mmappedChunk{
 			ref:        chunkRef,
 			minTime:    mint,
 			maxTime:    maxt,
@@ -1059,11 +1059,11 @@ func (h *Head) loadMmappedChunks(refSeries map[chunks.HeadSeriesRef]*memSeries) 
 
 // removeCorruptedMmappedChunks attempts to delete the corrupted mmapped chunks and if it fails, it clears all the previously
 // loaded mmapped chunks.
-func (h *Head) removeCorruptedMmappedChunks(err error) (map[chunks.HeadSeriesRef][]*mmappedChunk, map[chunks.HeadSeriesRef][]*mmappedChunk, chunks.ChunkDiskMapperRef, error) {
+func (h *Head) removeCorruptedMmappedChunks(err error) (map[chunks.HeadSeriesRef][]mmappedChunk, map[chunks.HeadSeriesRef][]mmappedChunk, chunks.ChunkDiskMapperRef, error) {
 	h.logger.Info("Deleting mmapped chunk files")
 	// We never want to preserve the in-memory series from snapshots if we are repairing m-map chunks.
 	if err := h.resetInMemoryState(); err != nil {
-		return map[chunks.HeadSeriesRef][]*mmappedChunk{}, map[chunks.HeadSeriesRef][]*mmappedChunk{}, 0, err
+		return map[chunks.HeadSeriesRef][]mmappedChunk{}, map[chunks.HeadSeriesRef][]mmappedChunk{}, 0, err
 	}
 
 	h.logger.Info("Deleting mmapped chunk files")
@@ -1073,7 +1073,7 @@ func (h *Head) removeCorruptedMmappedChunks(err error) (map[chunks.HeadSeriesRef
 		if err := h.chunkDiskMapper.Truncate(math.MaxUint32); err != nil {
 			h.logger.Error("Deletion of all mmap chunk files failed", "err", err)
 		}
-		return map[chunks.HeadSeriesRef][]*mmappedChunk{}, map[chunks.HeadSeriesRef][]*mmappedChunk{}, 0, nil
+		return map[chunks.HeadSeriesRef][]mmappedChunk{}, map[chunks.HeadSeriesRef][]mmappedChunk{}, 0, nil
 	}
 
 	h.logger.Info("Deletion of mmap chunk files successful, reattempting m-mapping the on-disk chunks")
@@ -1083,7 +1083,7 @@ func (h *Head) removeCorruptedMmappedChunks(err error) (map[chunks.HeadSeriesRef
 		if err := h.chunkDiskMapper.Truncate(math.MaxUint32); err != nil {
 			h.logger.Error("Deletion of all mmap chunk files failed after failed loading", "err", err)
 		}
-		mmappedChunks = map[chunks.HeadSeriesRef][]*mmappedChunk{}
+		mmappedChunks = map[chunks.HeadSeriesRef][]mmappedChunk{}
 	}
 
 	return mmappedChunks, oooMmappedChunks, lastRef, nil
@@ -2615,8 +2615,8 @@ type memSeries struct {
 	// before compaction: mmappedChunks=[p5,p6,p7,p8,p9] firstChunkID=5
 	//  after compaction: mmappedChunks=[p7,p8,p9]       firstChunkID=7
 	//
-	// pN is the pointer to the mmappedChunk referred to by HeadChunkID=N
-	mmappedChunks []*mmappedChunk
+	// pN is the mmappedChunk referred to by HeadChunkID=N.
+	mmappedChunks []mmappedChunk
 	// Most recent chunks in memory that are still being built or waiting to be mmapped.
 	// This is a linked list, headChunks points to the most recent chunk, headChunks.prev points
 	// to older chunk and so on.
@@ -2658,7 +2658,7 @@ type memSeries struct {
 // memSeriesOOOFields contains the fields required by memSeries
 // to handle out-of-order data.
 type memSeriesOOOFields struct {
-	oooMmappedChunks []*mmappedChunk    // Immutable chunks on disk containing OOO samples.
+	oooMmappedChunks []mmappedChunk     // Immutable chunks on disk containing OOO samples.
 	oooHeadChunk     *oooHeadChunk      // Most recent chunk for ooo samples in memory that's still being built.
 	firstOOOChunkID  chunks.HeadChunkID // HeadOOOChunkID for oooMmappedChunks[0].
 }
@@ -2867,7 +2867,7 @@ type mmappedChunk struct {
 }
 
 // Returns true if the chunk overlaps [mint, maxt].
-func (mc *mmappedChunk) OverlapsClosedInterval(mint, maxt int64) bool {
+func (mc mmappedChunk) OverlapsClosedInterval(mint, maxt int64) bool {
 	return overlapsClosedInterval(mc.minTime, mc.maxTime, mint, maxt)
 }
 
