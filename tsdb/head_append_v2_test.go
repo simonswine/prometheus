@@ -1808,11 +1808,10 @@ func TestHistogramInWALAndMmapChunk_AppenderV2(t *testing.T) {
 	// There should be 20 mmap chunks in s1.
 	ms := head.series.getByHash(s1.Hash(), s1)
 	require.Len(t, ms.mmappedChunks, 25)
-	expMmapChunks := make([]*mmappedChunk, 0, 20)
+	expMmapChunks := make([]mmappedChunk, 0, 20)
 	for _, mmap := range ms.mmappedChunks {
 		require.Positive(t, mmap.numSamples)
-		cpy := *mmap
-		expMmapChunks = append(expMmapChunks, &cpy)
+		expMmapChunks = append(expMmapChunks, mmap)
 	}
 	expHeadChunkSamples := ms.headChunks.chunk.NumSamples()
 	require.Positive(t, expHeadChunkSamples)
@@ -3145,7 +3144,7 @@ func testOOOMmapReplayAppenderV2(t *testing.T, scenario sampleTypeScenario) {
 		require.Equal(t, int(m.numSamples), chk.NumSamples())
 	}
 
-	expMmapChunks := make([]*mmappedChunk, 3)
+	expMmapChunks := make([]mmappedChunk, 3)
 	copy(expMmapChunks, ms.ooo.oooMmappedChunks)
 
 	// Restart head.
@@ -3173,7 +3172,7 @@ func testOOOMmapReplayAppenderV2(t *testing.T, scenario sampleTypeScenario) {
 		require.Equal(t, int(m.numSamples), chk.NumSamples())
 	}
 
-	actMmapChunks := make([]*mmappedChunk, len(expMmapChunks))
+	actMmapChunks := make([]mmappedChunk, len(expMmapChunks))
 	copy(actMmapChunks, ms.ooo.oooMmappedChunks)
 
 	require.Equal(t, expMmapChunks, actMmapChunks)
@@ -3221,7 +3220,7 @@ func TestHead_Init_DiscardChunksWithUnsupportedEncoding(t *testing.T) {
 	require.NotNil(t, series, "should return the series we created above")
 
 	series.mmapChunks(h.chunkDiskMapper)
-	expChunks := make([]*mmappedChunk, len(series.mmappedChunks))
+	expChunks := make([]mmappedChunk, len(series.mmappedChunks))
 	copy(expChunks, series.mmappedChunks)
 
 	require.NoError(t, h.Close())
