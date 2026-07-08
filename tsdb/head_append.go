@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/prometheus/prometheus/model/exemplar"
@@ -2201,6 +2202,8 @@ func (s *memSeries) mmapCurrentOOOHeadChunk(o chunkOpts, logger *slog.Logger) []
 		return nil
 	}
 	chunkRefs := make([]chunks.ChunkDiskMapperRef, 0, len(chks))
+	chunksToMmap := min(len(chks), max((oooChunkIDMask-1)-len(s.ooo.oooMmappedChunks), 0))
+	s.ooo.oooMmappedChunks = slices.Grow(s.ooo.oooMmappedChunks, chunksToMmap)
 	for _, memchunk := range chks {
 		if len(s.ooo.oooMmappedChunks) >= (oooChunkIDMask - 1) {
 			logger.Error("Too many OOO chunks, dropping data", "series", s.lset.String())
@@ -2229,7 +2232,9 @@ func (s *memSeries) mmapChunks(chunkDiskMapper *chunks.ChunkDiskMapper) (count i
 	// Write chunks starting from the oldest one and stop before we get to current s.headChunks.
 	// If we have this chain: s.headChunks{t4} -> t3 -> t2 -> t1 -> t0
 	// then we need to write chunks t0 to t3, but skip s.headChunks.
-	for i := s.headChunks.len() - 1; i > 0; i-- {
+	chunksToMmap := s.headChunks.len() - 1
+	s.mmappedChunks = slices.Grow(s.mmappedChunks, chunksToMmap)
+	for i := chunksToMmap; i > 0; i-- {
 		chk := s.headChunks.atOffset(i)
 		chunkRef := chunkDiskMapper.WriteChunk(s.ref, chk.minTime, chk.maxTime, chk.chunk, false, handleChunkWriteError)
 		s.mmappedChunks = append(s.mmappedChunks, mmappedChunk{
