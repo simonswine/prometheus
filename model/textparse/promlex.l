@@ -16,6 +16,7 @@ package textparse
 
 import (
     "fmt"
+    "io"
 )
 
 const (
@@ -41,6 +42,61 @@ func (l *promlexer) Lex() token {
     }
     c := l.b[l.i]
     l.start = l.i
+
+    if l.state == sInit || l.state == sMeta1 {
+        if end := scanMetricNameFast(l.b, l.i); end != l.i {
+            l.i = end
+            if end == len(l.b) {
+                l.err = io.EOF
+            }
+            if l.state == sInit {
+                l.state = sValue
+            } else {
+                l.state = sMeta2
+            }
+            return tMName
+        }
+    } else if l.state == sLabels {
+        if end := scanLabelNameFast(l.b, l.i); end != l.i {
+            l.i = end
+            if end == len(l.b) {
+                l.err = io.EOF
+            }
+            return tLName
+        }
+    } else if l.state == sLValue {
+        if end := scanUnescapedQuotedFast(l.b, l.i, true); end != l.i {
+            l.i = end
+            if end == len(l.b) {
+                l.err = io.EOF
+            }
+            l.state = sLabels
+            return tLValue
+        }
+    } else if l.state == sValue {
+        if end := scanPromValueFast(l.b, l.i); end != l.i {
+            l.i = end
+            if end == len(l.b) {
+                l.err = io.EOF
+            }
+            l.state = sTimestamp
+            return tValue
+        }
+    } else if l.state == sTimestamp {
+        if end := scanPromTimestampFast(l.b, l.i); end != l.i {
+            l.i = end
+            if end == len(l.b) {
+                l.err = io.EOF
+            }
+            return tTimestamp
+        }
+    } else if l.state == sMeta2 && c != 0 {
+        if end := scanNewlineFast(l.b, l.i); end >= 0 {
+            l.i = end
+            l.state = sInit
+            return tText
+        }
+    }
 
 %}
 
@@ -94,6 +150,14 @@ C     [^\n]
 }
 
 func (l *promlexer) consumeComment() token {
+    if l.cur() == 0 {
+        return tEOF
+    }
+    if end := scanNewlineFast(l.b, l.i); end >= 0 {
+        l.i = end
+        l.state = sInit
+        return tComment
+    }
     for c := l.cur(); ; c = l.next() {
         switch c {
         case 0:
