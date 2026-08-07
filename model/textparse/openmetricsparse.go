@@ -103,13 +103,29 @@ type OpenMetricsParser struct {
 	hasExemplarTs bool
 
 	// Start timestamp parsing state.
-	st        int64
-	stHashSet uint64
+	// stCache maps the series identity hash (see seriesHash) of a series to the
+	// start timestamp in milliseconds parsed from its _created series. It only
+	// holds the start timestamps of the metric family being parsed and is reset
+	// on every metric family boundary.
+	stCache map[uint64]int64
+	// stFamilyScanned is true once the remainder of the current metric family
+	// has been scanned for _created series, i.e. stCache holds all start
+	// timestamps of this family.
+	stFamilyScanned bool
+	// stLastHash and stLast memoize the previous StartTimestamp lookup, as
+	// consecutive series of a metric family, e.g. the buckets of a histogram,
+	// commonly share the same start timestamp. stLastValid tells whether they
+	// hold a lookup of the metric family being parsed.
+	stLastHash  uint64
+	stLast      int64
+	stLastValid bool
+	// stHashBuf is a buffer reused by seriesHash across calls.
+	stHashBuf []byte
 	// ignoreExemplar instructs the parser to not overwrite exemplars (to keep them while peeking ahead).
 	ignoreExemplar bool
-	// visitedMFName is the metric family name of the last visited metric when peeking ahead
-	// for _created series during the execution of the StartTimestamp method.
-	visitedMFName           []byte
+	// peeking is true while scanning ahead for _created series, in which case
+	// Next must not reset the start timestamp state it is collecting.
+	peeking                 bool
 	skipSTSeries            bool
 	enableTypeAndUnitLabels bool
 }
@@ -286,32 +302,71 @@ func (p *OpenMetricsParser) Exemplar(e *exemplar.Exemplar) bool {
 }
 
 // StartTimestamp returns the start timestamp for a current Metric, or 0 if it does not exist.
-// NOTE(Maniktherana): Might use additional CPU/mem resources due to deep copy of parser required for peeking given 1.0 OM specification on _created series.
+//
+// The 1.0 OpenMetrics specification exposes start timestamps as separate
+// _created series, so they can only be resolved by looking at the other series
+// of the same metric family. Next collects those while parsing, but a start
+// timestamp may be asked for before the _created series was reached, in which
+// case the remainder of the metric family has to be scanned ahead. That scan
+// happens at most once per metric family.
+//
+// Labels and Series of the current entry must be consumed before calling this
+// method, as scanning ahead invalidates the series bytes and the label offsets
+// of the current entry. Exemplars are preserved and may still be read after.
+// TODO: Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid the scan.
 func (p *OpenMetricsParser) StartTimestamp() int64 {
 	if !typeRequiresST(p.mtype) {
 		// Not a ST supported metric type, fast path.
-		p.stHashSet = 0 // Use stHashSet as a single way of telling "empty cache"
+		return 0
+	}
+	if p.stFamilyScanned && len(p.stCache) == 0 {
+		// The whole metric family was parsed already and holds no _created
+		// series at all, so there is nothing to look up.
 		return 0
 	}
 
-	var (
-		buf      []byte
-		currName []byte
-	)
+	currHash := p.seriesHash(p.currentMFName())
+	if p.stLastValid && currHash == p.stLastHash {
+		return p.stLast
+	}
+
+	if !p.stFamilyScanned {
+		if st, ok := p.stCache[currHash]; ok {
+			return p.memoizeST(currHash, st)
+		}
+		// The _created series may still be ahead of the current series.
+		p.scanFamilyForST()
+	}
+	// Zero if the metric family holds no _created series for this series.
+	return p.memoizeST(currHash, p.stCache[currHash])
+}
+
+// memoizeST memoizes and returns the start timestamp resolved for the series
+// identified by hash, so that the next series sharing its start timestamp does
+// not have to look it up again.
+func (p *OpenMetricsParser) memoizeST(hash uint64, st int64) int64 {
+	p.stLastHash = hash
+	p.stLast = st
+	p.stLastValid = true
+	return st
+}
+
+// currentMFName returns the metric family name of the current series.
+func (p *OpenMetricsParser) currentMFName() []byte {
 	if len(p.series) > 1 && p.series[0] == '{' && p.series[1] == '"' {
-		// special case for UTF-8 encoded metric family names.
-		currName = p.series[p.offsets[0]-p.start : p.mfNameLen+2]
-	} else {
-		currName = p.series[p.offsets[0]-p.start : p.mfNameLen]
+		// Special case for UTF-8 encoded metric family names.
+		return p.series[p.offsets[0]-p.start : p.mfNameLen+2]
 	}
+	return p.series[p.offsets[0]-p.start : p.mfNameLen]
+}
 
-	currHash := p.seriesHash(&buf, currName)
-	// Check cache, perhaps we fetched something already.
-	if currHash == p.stHashSet && p.st > 0 {
-		return p.st
-	}
-
-	// Create a new lexer and other core state details to reset the parser once this function is done executing.
+// scanFamilyForST parses the remainder of the current metric family so that
+// Next caches the start timestamps of all its _created series, and then rewinds
+// the parser to the entry it was on before. It invalidates the series bytes and
+// the label offsets of the current entry.
+func (p *OpenMetricsParser) scanFamilyForST() {
+	// Snapshot the lexer and the parser state that scanning ahead modifies, to
+	// reset the parser once this function is done executing.
 	resetLexer := &openMetricsLexer{
 		b:     p.l.b,
 		i:     p.l.i,
@@ -321,63 +376,54 @@ func (p *OpenMetricsParser) StartTimestamp() int64 {
 	}
 	resetStart := p.start
 	resetMType := p.mtype
+	resetMFNameLen := p.mfNameLen
 
-	p.skipSTSeries = false
+	p.peeking = true
 	p.ignoreExemplar = true
 	defer func() {
 		p.l = resetLexer
 		p.start = resetStart
 		p.mtype = resetMType
+		p.mfNameLen = resetMFNameLen
+		p.peeking = false
 		p.ignoreExemplar = false
+		p.stFamilyScanned = true
 	}()
 
 	for {
-		eType, err := p.Next()
+		// Next caches the start timestamp of every _created series it parses.
+		entry, err := p.Next()
 		if err != nil {
-			// This means p.Next() will give error too later on, so def no ST line found.
-			// This might result in partial scrape with wrong/missing ST, but only
-			// spec improvement would help.
-			// TODO: Make sure OM 1.1/2.0 pass ST via metadata or exemplar-like to avoid this.
-			p.resetSTParseValues()
-			return 0
+			// This means p.Next() will give an error too later on, so there is
+			// definitely no _created series left to find. This might result in a
+			// partial scrape with wrong/missing ST, but only a spec improvement
+			// would help.
+			return
 		}
-		if eType != EntrySeries {
-			// Assume we hit different family, no ST line found.
-			p.resetSTParseValues()
-			return 0
+		if entry != EntrySeries {
+			// We hit a different metric family, no _created series left to find.
+			return
 		}
-
-		peekedName := p.series[p.offsets[0]-p.start : p.offsets[1]-p.start]
-		if len(peekedName) < 8 || string(peekedName[len(peekedName)-8:]) != "_created" {
-			// Not a ST line, search more.
-			continue
-		}
-
-		// Remove _created suffix.
-		peekedHash := p.seriesHash(&buf, peekedName[:len(peekedName)-8])
-		if peekedHash != currHash {
-			// Found ST line for a different series, for our series no ST.
-			p.resetSTParseValues()
-			return 0
-		}
-
-		// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
-		// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
-		st := int64(p.val * 1000.0)
-		p.setSTParseValues(st, currHash, currName, true)
-		return st
 	}
 }
+
+// createdSuffix is the suffix of the series carrying the start timestamp of a
+// metric family, as defined by the 1.0 OpenMetrics specification.
+const createdSuffix = "_created"
 
 var (
 	leBytes       = []byte{108, 101}
 	quantileBytes = []byte{113, 117, 97, 110, 116, 105, 108, 101}
 )
 
-// seriesHash generates a hash based on the metric family name and the offsets
-// of label names and values from the parsed OpenMetrics data. It skips quantile
-// and le labels for summaries and histograms respectively.
-func (p *OpenMetricsParser) seriesHash(offsetsArr *[]byte, metricFamilyName []byte) uint64 {
+// seriesHash generates a hash identifying the current series, based on the
+// given metric family name and the offsets of label names and values from the
+// parsed OpenMetrics data. It skips quantile and le labels for summaries and
+// histograms respectively, so that all series of a summary or histogram share
+// the hash of their _created series.
+func (p *OpenMetricsParser) seriesHash(metricFamilyName []byte) uint64 {
+	buf := p.stHashBuf[:0]
+
 	// Iterate through p.offsets to find the label names and values.
 	for i := 2; i < len(p.offsets); i += 4 {
 		lStart := p.offsets[i] - p.start
@@ -390,33 +436,41 @@ func (p *OpenMetricsParser) seriesHash(offsetsArr *[]byte, metricFamilyName []by
 		if p.mtype == model.MetricTypeHistogram && bytes.Equal(label, leBytes) {
 			continue
 		}
-		*offsetsArr = append(*offsetsArr, p.series[lStart:lEnd]...)
+		buf = append(buf, label...)
 		vStart := p.offsets[i+2] - p.start
 		vEnd := p.offsets[i+3] - p.start
-		*offsetsArr = append(*offsetsArr, p.series[vStart:vEnd]...)
+		buf = append(buf, p.series[vStart:vEnd]...)
 	}
 
-	*offsetsArr = append(*offsetsArr, metricFamilyName...)
-	hashedOffsets := xxhash.Sum64(*offsetsArr)
+	buf = append(buf, metricFamilyName...)
 
-	// Reset the offsets array for later reuse.
-	*offsetsArr = (*offsetsArr)[:0]
-	return hashedOffsets
+	// Retain the buffer for later reuse.
+	p.stHashBuf = buf
+	return xxhash.Sum64(buf)
 }
 
-// setSTParseValues sets the parser to the state after StartTimestamp method was called and ST was found.
-// This is useful to prevent re-parsing the same series again and early return the ST value.
-func (p *OpenMetricsParser) setSTParseValues(st int64, stHashSet uint64, mfName []byte, skipSTSeries bool) {
-	p.st = st
-	p.stHashSet = stHashSet
-	p.visitedMFName = mfName
-	p.skipSTSeries = skipSTSeries // Do we need to set it?
+// cacheCreatedSeriesST caches the start timestamp held by the just parsed
+// _created series, keyed by the hash identifying the series it belongs to.
+// It must only be called when isCreatedSeries reported true.
+func (p *OpenMetricsParser) cacheCreatedSeriesST() {
+	name := p.series[p.offsets[0]-p.start : p.offsets[1]-p.start]
+	// Strip the _created suffix to get the name of the series this start
+	// timestamp belongs to.
+	hash := p.seriesHash(name[:len(name)-len(createdSuffix)])
+
+	if p.stCache == nil {
+		p.stCache = make(map[uint64]int64)
+	}
+	// All timestamps in OpenMetrics are Unix Epoch in seconds. Convert to milliseconds.
+	// https://github.com/prometheus/OpenMetrics/blob/v1.0.0/specification/OpenMetrics.md#timestamps
+	p.stCache[hash] = int64(p.val * 1000.0)
 }
 
-// resetSTParseValues resets the parser to the state before StartTimestamp method was called.
-func (p *OpenMetricsParser) resetSTParseValues() {
-	p.stHashSet = 0
-	p.skipSTSeries = true
+// resetSTCache drops the start timestamps collected for the previous metric family.
+func (p *OpenMetricsParser) resetSTCache() {
+	clear(p.stCache)
+	p.stFamilyScanned = false
+	p.stLastValid = false
 }
 
 // typeRequiresST returns true if the metric type requires a _created timestamp.
@@ -514,6 +568,14 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 					return EntryInvalid, fmt.Errorf("help text %q is not a valid utf8 string", p.text)
 				}
 			}
+			if !p.peeking {
+				// A new metric family starts, so the start timestamps collected
+				// for the previous one are not valid anymore. Metadata always
+				// precedes the _created series of its own family, so nothing
+				// collected for this family can be dropped here.
+				p.resetSTCache()
+			}
+
 			switch t {
 			case tHelp:
 				return EntryHelp, nil
@@ -545,7 +607,7 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 			if err := p.parseSeriesEndOfLine(p.nextToken()); err != nil {
 				return EntryInvalid, err
 			}
-			if p.skipSTSeries && p.isCreatedSeries() {
+			if p.handleCreatedSeries() {
 				continue
 			}
 			return EntrySeries, nil
@@ -566,7 +628,7 @@ func (p *OpenMetricsParser) Next() (Entry, error) {
 			if err := p.parseSeriesEndOfLine(t2); err != nil {
 				return EntryInvalid, err
 			}
-			if p.skipSTSeries && p.isCreatedSeries() {
+			if p.handleCreatedSeries() {
 				continue
 			}
 			return EntrySeries, nil
@@ -699,11 +761,22 @@ func (p *OpenMetricsParser) parseLVals(offsets []int, isExemplar bool) ([]int, e
 // isCreatedSeries returns true if the current series is a _created series.
 func (p *OpenMetricsParser) isCreatedSeries() bool {
 	metricName := p.series[p.offsets[0]-p.start : p.offsets[1]-p.start]
-	// check length so the metric is longer than len("_created")
-	if typeRequiresST(p.mtype) && len(metricName) >= 8 && string(metricName[len(metricName)-8:]) == "_created" {
+	// Check length so the metric is longer than len("_created").
+	if typeRequiresST(p.mtype) && len(metricName) >= len(createdSuffix) && string(metricName[len(metricName)-len(createdSuffix):]) == createdSuffix {
 		return true
 	}
 	return false
+}
+
+// handleCreatedSeries caches the start timestamp held by the current series if
+// it is a _created series, and reports whether it should be skipped, i.e. not
+// be exposed as a regular series.
+func (p *OpenMetricsParser) handleCreatedSeries() bool {
+	if !p.isCreatedSeries() {
+		return false
+	}
+	p.cacheCreatedSeriesST()
+	return p.skipSTSeries
 }
 
 // parseSeriesEndOfLine parses the series end of the line (value, optional
