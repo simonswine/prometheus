@@ -116,6 +116,23 @@ foobar_created 1520430004
 foobar_sum 324789.6
 foobar{quantile="0.95"} 123.8
 foobar{quantile="0.99"} 150.1
+# HELP thing Histogram with _created as the first line
+# TYPE thing histogram
+thing_created 1520872607.123
+thing_count 17
+thing_sum 324789.3
+thing_bucket{le="0.0"} 0
+thing_bucket{le="+Inf"} 17
+# HELP thing_c Counter with _created as the first line
+# TYPE thing_c counter
+thing_c_created 1520872607.123
+thing_c_total 14123.232
+# HELP mixed Counter with _created lines in a different order than its series
+# TYPE mixed counter
+mixed_total{a="1"} 1
+mixed_total{a="2"} 2
+mixed_created{a="2"} 1520430005
+mixed_created{a="1"} 1520430006
 # HELP nansum Summary with NaN value
 # TYPE nansum summary
 nansum_count 0
@@ -640,6 +657,87 @@ nansum{quantile="0.99"} NaN`
 					),
 					st: 1520430004000,
 				}, {
+					m:    "thing",
+					help: "Histogram with _created as the first line",
+				}, {
+					m:   "thing",
+					typ: model.MetricTypeHistogram,
+				}, {
+					m: `thing_count`,
+					v: 17,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "thing_count", "__type__", string(model.MetricTypeHistogram)),
+						labels.FromStrings("__name__", "thing_count"),
+					),
+					st: 1520872607123,
+				}, {
+					m: `thing_sum`,
+					v: 324789.3,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "thing_sum", "__type__", string(model.MetricTypeHistogram)),
+						labels.FromStrings("__name__", "thing_sum"),
+					),
+					st: 1520872607123,
+				}, {
+					m: `thing_bucket{le="0.0"}`,
+					v: 0,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "thing_bucket", "__type__", string(model.MetricTypeHistogram), "le", "0.0"),
+						labels.FromStrings("__name__", "thing_bucket", "le", "0.0"),
+					),
+					st: 1520872607123,
+				}, {
+					m: `thing_bucket{le="+Inf"}`,
+					v: 17,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "thing_bucket", "__type__", string(model.MetricTypeHistogram), "le", "+Inf"),
+						labels.FromStrings("__name__", "thing_bucket", "le", "+Inf"),
+					),
+					st: 1520872607123,
+				}, {
+					m:    "thing_c",
+					help: "Counter with _created as the first line",
+				}, {
+					m:   "thing_c",
+					typ: model.MetricTypeCounter,
+				}, {
+					m: `thing_c_total`,
+					v: 14123.232,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "thing_c_total", "__type__", string(model.MetricTypeCounter)),
+						labels.FromStrings("__name__", "thing_c_total"),
+					),
+					st: 1520872607123,
+				}, {
+					m:    "mixed",
+					help: "Counter with _created lines in a different order than its series",
+				}, {
+					m:   "mixed",
+					typ: model.MetricTypeCounter,
+				}, {
+					m: `mixed_total{a="1"}`,
+					v: 1,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "mixed_total", "__type__", string(model.MetricTypeCounter), "a", "1"),
+						labels.FromStrings("__name__", "mixed_total", "a", "1"),
+					),
+					st: 1520430006000,
+				}, {
+					m: `mixed_total{a="2"}`,
+					v: 2,
+					lset: typeAndUnitLabels(
+						typeAndUnitEnabled,
+						labels.FromStrings("__name__", "mixed_total", "__type__", string(model.MetricTypeCounter), "a", "2"),
+						labels.FromStrings("__name__", "mixed_total", "a", "2"),
+					),
+					st: 1520430005000,
+				}, {
 					m:    "nansum",
 					help: "Summary with NaN value",
 				}, {
@@ -754,6 +852,7 @@ quotedexemplar2_count 1 # {"id.thing"="histogram-count-test",other="hello"} 4
 			m:    `{"go.gc_duration_seconds_sum"}`,
 			v:    0.004304266,
 			lset: labels.FromStrings("__name__", "go.gc_duration_seconds_sum"),
+			st:   1520872607123,
 		}, {
 			m: `{"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"}`,
 			v: 10.0,
@@ -1181,60 +1280,6 @@ func TestSTParseFailures(t *testing.T) {
 		input    string
 		expected []parsedEntry
 	}{
-		{
-			name: "_created line is a first one",
-			input: `# HELP thing histogram with _created as first line
-# TYPE thing histogram
-thing_created 1520872607.123
-thing_count 17
-thing_sum 324789.3
-thing_bucket{le="0.0"} 0
-thing_bucket{le="+Inf"} 17
-# HELP thing_c counter with _created as first line
-# TYPE thing_c counter
-thing_c_created 1520872607.123
-thing_c_total 14123.232
-# EOF
-`,
-			expected: []parsedEntry{
-				{
-					m:    "thing",
-					help: "histogram with _created as first line",
-				},
-				{
-					m:   "thing",
-					typ: model.MetricTypeHistogram,
-				},
-				{
-					m:  `thing_count`,
-					st: 0, // Should be int64p(1520872607123).
-				},
-				{
-					m:  `thing_sum`,
-					st: 0, // Should be int64p(1520872607123).
-				},
-				{
-					m:  `thing_bucket{le="0.0"}`,
-					st: 0, // Should be int64p(1520872607123).
-				},
-				{
-					m:  `thing_bucket{le="+Inf"}`,
-					st: 0, // Should be int64p(1520872607123),
-				},
-				{
-					m:    "thing_c",
-					help: "counter with _created as first line",
-				},
-				{
-					m:   "thing_c",
-					typ: model.MetricTypeCounter,
-				},
-				{
-					m:  `thing_c_total`,
-					st: 0, // Should be int64p(1520872607123).
-				},
-			},
-		},
 		{
 			// TODO(bwplotka): Kind of correct bevaviour? If yes, let's move to the OK tests above.
 			name: "maybe counter with no meta",

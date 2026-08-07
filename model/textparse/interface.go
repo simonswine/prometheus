@@ -79,6 +79,11 @@ type Parser interface {
 	// StartTimestamp returns the start timestamp (in milliseconds) for the
 	// current sample. It returns 0 if it is unknown e.g. if it wasn't set or
 	// if the scrape protocol or metric type does not support start timestamps.
+	//
+	// Series, Histogram and Labels of the current sample must be consumed
+	// before calling this method, as implementations may have to read ahead to
+	// resolve the start timestamp, which invalidates the bytes and labels of
+	// the current sample. Exemplar may still be called after.
 	StartTimestamp() int64
 
 	// Next advances the parser to the next sample.
