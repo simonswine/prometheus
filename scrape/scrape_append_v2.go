@@ -98,14 +98,27 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 		return total, added, seriesAdded, err
 	}
 
-	p, err := textparse.New(b, contentType, sl.symbolTable, textparse.ParserOptions{
+	opts := textparse.ParserOptions{
 		EnableTypeAndUnitLabels:                 sl.enableTypeAndUnitLabels,
 		IgnoreNativeHistograms:                  !sl.enableNativeHistogramScraping,
 		ConvertClassicHistogramsToNHCB:          sl.convertClassicHistToNHCB,
 		KeepClassicOnClassicAndNativeHistograms: sl.alwaysScrapeClassicHist,
 		OpenMetricsSkipSTSeries:                 sl.parseST,
 		FallbackContentType:                     sl.fallbackScrapeProtocol,
-	})
+	}
+	var p textparse.Parser
+	plainText, err := textparse.IsPrometheusText(contentType, opts.FallbackContentType)
+	if plainText && !opts.ConvertClassicHistogramsToNHCB {
+		sl.promParserReader.Reset(b)
+		if sl.promParser == nil {
+			sl.promParser = textparse.NewPromParserReader(&sl.promParserReader, sl.symbolTable, sl.enableTypeAndUnitLabels)
+		} else {
+			sl.promParser.Reset(&sl.promParserReader)
+		}
+		p = sl.promParser
+	} else {
+		p, err = textparse.New(b, contentType, sl.symbolTable, opts)
+	}
 	if p == nil {
 		sl.l.Error(
 			"Failed to determine correct type of scrape target.",
@@ -127,7 +140,8 @@ func (sl *scrapeLoopAppenderV2) append(b []byte, contentType string, ts time.Tim
 		appErrs        = appendErrors{}
 		sampleLimitErr error
 		bucketLimitErr error
-		lset           labels.Labels     // Escapes to heap so hoisted out of loop.
+		lset           labels.Labels // Escapes to heap so hoisted out of loop.
+		labelBuilder   = labels.NewScratchBuilderWithSymbolTable(sl.symbolTable, 0)
 		e              exemplar.Exemplar // Escapes to heap so hoisted out of loop.
 		lastMeta       *metaEntry
 		lastMFName     []byte
@@ -151,6 +165,7 @@ loop:
 		var (
 			et                       textparse.Entry
 			sampleAdded, isHistogram bool
+			coldDrop                 bool
 			st                       int64
 			met                      []byte
 			parsedTimestamp          *int64
@@ -160,7 +175,13 @@ loop:
 			skipAppend               bool
 			stCache                  *stCache
 		)
-		if et, err = p.Next(); err != nil {
+		staged, stagedParsing := p.(textparse.StagedParser)
+		if stagedParsing {
+			et, err = staged.NextSeries()
+		} else {
+			et, err = p.Next()
+		}
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				err = nil
 			}
@@ -172,13 +193,16 @@ loop:
 		case textparse.EntryType:
 			// TODO(bwplotka): Build meta entry directly instead of locking and updating the map. This will
 			// allow to properly update metadata when e.g unit was added, then removed;
-			lastMFName, lastMeta = sl.cache.setType(p.Type())
+			mfName, meta := sl.cache.setType(p.Type())
+			lastMFName, lastMeta = append([]byte(nil), mfName...), meta
 			continue
 		case textparse.EntryHelp:
-			lastMFName, lastMeta = sl.cache.setHelp(p.Help())
+			mfName, meta := sl.cache.setHelp(p.Help())
+			lastMFName, lastMeta = append([]byte(nil), mfName...), meta
 			continue
 		case textparse.EntryUnit:
-			lastMFName, lastMeta = sl.cache.setUnit(p.Unit())
+			mfName, meta := sl.cache.setUnit(p.Unit())
+			lastMFName, lastMeta = append([]byte(nil), mfName...), meta
 			continue
 		case textparse.EntryComment:
 			continue
@@ -189,19 +213,19 @@ loop:
 		total++
 
 		t := defTime
-		if isHistogram {
+		if stagedParsing {
+			met = staged.SeriesKey()
+		} else if isHistogram {
 			met, parsedTimestamp, h, fh = p.Histogram()
 		} else {
 			met, parsedTimestamp, val = p.Series()
 		}
-		if !sl.honorTimestamps {
-			parsedTimestamp = nil
-		}
-		if parsedTimestamp != nil {
-			t = *parsedTimestamp
-		}
-
 		if sl.cache.getDropped(met) {
+			if stagedParsing {
+				if err = staged.SkipSeries(); err != nil {
+					break loop
+				}
+			}
 			continue
 		}
 		ce, seriesCached, seriesAlreadyScraped := sl.cache.get(met)
@@ -215,7 +239,15 @@ loop:
 			lset = ce.lset
 			hash = ce.hash
 		} else {
-			p.Labels(&lset)
+			if stagedParsing {
+				err = staged.ParseLabels(&labelBuilder)
+				if err != nil {
+					break loop
+				}
+				lset = labelBuilder.Labels()
+			} else {
+				p.Labels(&lset)
+			}
 			hash = lset.Hash()
 
 			// Hash label set as it is seen local to the target. Then add target labels
@@ -223,25 +255,44 @@ loop:
 			lset = sl.sampleMutator(lset)
 
 			// The label set may be set to empty to indicate dropping.
-			if lset.IsEmpty() {
-				sl.cache.addDropped(met)
-				continue
-			}
-
-			if !lset.Has(model.MetricNameLabel) {
+			coldDrop = lset.IsEmpty()
+			if !coldDrop && !lset.Has(model.MetricNameLabel) {
 				err = errNameLabelMandatory
 				break loop
 			}
-			if !lset.IsValid(sl.validationScheme) {
+			if !coldDrop && !lset.IsValid(sl.validationScheme) {
 				err = fmt.Errorf("invalid metric name or label names: %s", lset.String())
 				break loop
 			}
 
 			// If any label limits is exceeded the scrape should fail.
-			if err = verifyLabelLimits(lset, sl.labelLimits); err != nil {
+			if !coldDrop {
+				err = verifyLabelLimits(lset, sl.labelLimits)
+			}
+			if err != nil {
 				sl.metrics.targetScrapePoolExceededLabelLimits.Inc()
 				break loop
 			}
+		}
+
+		if stagedParsing {
+			parsedTimestamp, val, err = staged.ParseSeries()
+			if err != nil {
+				break loop
+			}
+			if !seriesCached && coldDrop {
+				sl.cache.addDropped(met)
+				continue
+			}
+		} else if !seriesCached && coldDrop {
+			sl.cache.addDropped(met)
+			continue
+		}
+		if !sl.honorTimestamps {
+			parsedTimestamp = nil
+		}
+		if parsedTimestamp != nil {
+			t = *parsedTimestamp
 		}
 
 		exemplars = exemplars[:0] // Reset and reuse the exemplar slice.

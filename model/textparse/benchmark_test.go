@@ -57,6 +57,7 @@ func BenchmarkParsePromText(b *testing.B) {
 
 	for _, parser := range []string{
 		"promtext",
+		"promtext-reader",
 		"omtext", // Compare how omtext parser deals with Prometheus text format.
 		"expfmt-promtext",
 	} {
@@ -81,6 +82,7 @@ func BenchmarkParsePromText_NoMeta(b *testing.B) {
 
 	for _, parser := range []string{
 		"promtext",
+		"promtext-reader",
 		"expfmt-promtext",
 	} {
 		b.Run(fmt.Sprintf("parser=%v", parser), func(b *testing.B) {
@@ -146,6 +148,10 @@ func benchParse(b *testing.B, data []byte, parser string) {
 	case "promtext":
 		newParserFn = func(b []byte, st *labels.SymbolTable) Parser {
 			return NewPromParser(b, st, false)
+		}
+	case "promtext-reader":
+		newParserFn = func(b []byte, st *labels.SymbolTable) Parser {
+			return NewPromParserReader(bytes.NewReader(b), st, false)
 		}
 	case "promproto":
 		newParserFn = func(b []byte, st *labels.SymbolTable) Parser {

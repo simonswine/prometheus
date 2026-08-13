@@ -230,10 +230,16 @@ func (p *PromParser) Comment() []byte {
 
 // Labels writes the labels of the current sample into the passed labels.
 func (p *PromParser) Labels(l *labels.Labels) {
-	// Defensive copy in case the following keeps a reference.
-	// See https://github.com/prometheus/prometheus/issues/16490
-	s := string(p.series)
-	p.builder.Reset()
+	p.buildLabels(&p.builder)
+	*l = p.builder.Labels()
+}
+
+func (p *PromParser) buildLabels(builder *labels.ScratchBuilder) {
+	// Label strings borrow from the parser input. The builder must copy or
+	// intern them before that input is released or reused.
+	builder.SetUnsafeAdd(true)
+	s := yoloString(p.series)
+	builder.Reset()
 	metricName := unreplace(s[p.offsets[0]-p.start : p.offsets[1]-p.start])
 
 	m := schema.Metadata{
@@ -245,9 +251,9 @@ func (p *PromParser) Labels(l *labels.Labels) {
 	}
 
 	if p.enableTypeAndUnitLabels {
-		m.AddToLabels(&p.builder)
+		m.AddToLabels(builder)
 	} else {
-		p.builder.Add(labels.MetricName, metricName)
+		builder.Add(labels.MetricName, metricName)
 	}
 	for i := 2; i < len(p.offsets); i += 4 {
 		a := p.offsets[i] - p.start
@@ -260,11 +266,10 @@ func (p *PromParser) Labels(l *labels.Labels) {
 		c := p.offsets[i+2] - p.start
 		d := p.offsets[i+3] - p.start
 		value := normalizeFloatsInLabelValues(p.mtype, label, unreplace(s[c:d]))
-		p.builder.Add(label, value)
+		builder.Add(label, value)
 	}
 
-	p.builder.Sort()
-	*l = p.builder.Labels()
+	builder.Sort()
 }
 
 // Exemplar implements the Parser interface. However, since the classic

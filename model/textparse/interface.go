@@ -16,6 +16,7 @@ package textparse
 import (
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 
 	"github.com/prometheus/common/model"
@@ -86,6 +87,24 @@ type Parser interface {
 	Next() (Entry, error)
 }
 
+// StagedParser exposes Prometheus text series parsing in stages so callers can
+// consult a raw-series cache before parsing labels, values, or timestamps.
+type StagedParser interface {
+	Parser
+
+	Reset(io.Reader)
+	NextSeries() (Entry, error)
+	SeriesKey() []byte
+	ParseLabels(*labels.ScratchBuilder) error
+	ParseSeries() (*int64, float64, error)
+	SkipSeries() error
+}
+
+// NewPromParserReader returns a staged Prometheus text parser backed by r.
+func NewPromParserReader(r io.Reader, st *labels.SymbolTable, enableTypeAndUnitLabels bool) StagedParser {
+	return newPromReaderParser(r, st, enableTypeAndUnitLabels)
+}
+
 // extractMediaType returns the mediaType of a required parser. It tries first to
 // extract a valid and supported mediaType from contentType. If that fails,
 // the provided fallbackType (possibly an empty string) is returned, together with
@@ -120,6 +139,14 @@ func extractMediaType(contentType, fallbackType string) (string, error) {
 		return "", fmt.Errorf("received unsupported Content-Type %q and no fallback_scrape_protocol specified for target", contentType)
 	}
 	return fallbackType, fmt.Errorf("received unsupported Content-Type %q, using fallback_scrape_protocol %q", contentType, fallbackType)
+}
+
+// IsPrometheusText reports whether contentType and fallbackType resolve to the
+// Prometheus text format. The returned error is a warning when a fallback was
+// selected and fatal when no parser format could be resolved.
+func IsPrometheusText(contentType, fallbackType string) (bool, error) {
+	mediaType, err := extractMediaType(contentType, fallbackType)
+	return mediaType == "text/plain", err
 }
 
 type ParserOptions struct {

@@ -2490,6 +2490,82 @@ func BenchmarkScrapeLoopAppend(b *testing.B) {
 	}
 }
 
+// BenchmarkScrapeLoopAppendV2PromTextCache measures the staged Prometheus text
+// parser in the cache patterns it is intended to optimize. Stable cases reuse
+// every raw series key. Churn cases change the raw key for half of the series
+// on every scrape while leaving the other half stable.
+func BenchmarkScrapeLoopAppendV2PromTextCache(b *testing.B) {
+	const (
+		seriesCount = 2000
+		bodyCount   = 16
+	)
+
+	for _, churnPercent := range []int{0, 50} {
+		for _, dropPercent := range []int{0, 90} {
+			name := fmt.Sprintf("churn=%d%%/drop=%d%%", churnPercent, dropPercent)
+			b.Run(name, func(b *testing.B) {
+				bodies := make([][]byte, bodyCount)
+				for body := range bodies {
+					bodies[body] = makePromTextCacheBenchmarkBody(seriesCount, churnPercent, dropPercent, body)
+				}
+
+				a := teststorage.NewAppendable().SkipRecording(true)
+				sl, _ := newTestScrapeLoop(b, withAppendable(a, true), func(sl *scrapeLoop) {
+					if dropPercent > 0 {
+						sl.sampleMutator = func(l labels.Labels) labels.Labels {
+							if l.Get("drop") == "yes" {
+								return labels.EmptyLabels()
+							}
+							return l
+						}
+					}
+				})
+
+				// Seed the stable retained and dropped-series caches before timing.
+				app := sl.appender()
+				if _, _, _, err := app.append(bodies[0], "text/plain", time.Time{}); err != nil {
+					b.Fatal(err)
+				}
+				if err := app.Rollback(); err != nil {
+					b.Fatal(err)
+				}
+
+				b.SetBytes(int64(len(bodies[0])))
+				b.ReportAllocs()
+				b.ResetTimer()
+				ts := time.Time{}
+				body := 1
+				for b.Loop() {
+					app := sl.appender()
+					ts = ts.Add(time.Second)
+					if _, _, _, err := app.append(bodies[body], "text/plain", ts); err != nil {
+						b.Fatal(err)
+					}
+					if err := app.Rollback(); err != nil {
+						b.Fatal(err)
+					}
+					body = (body + 1) % len(bodies)
+				}
+			})
+		}
+	}
+}
+
+func makePromTextCacheBenchmarkBody(seriesCount, churnPercent, dropPercent, generation int) []byte {
+	var body bytes.Buffer
+	for series := range seriesCount {
+		fmt.Fprintf(&body, "benchmark_metric{id=\"%d\"", series)
+		if series*100/seriesCount < dropPercent {
+			body.WriteString(",drop=\"yes\"")
+		}
+		if series*100/seriesCount >= 100-churnPercent {
+			fmt.Fprintf(&body, ",generation=\"%d\"", generation)
+		}
+		body.WriteString("} 1\n")
+	}
+	return body.Bytes()
+}
+
 func BenchmarkScrapeLoopAppend_STSynthesis(b *testing.B) {
 	for _, withStorage := range []bool{false, true} {
 		for _, synthesizeST := range []bool{false, true} {
@@ -3406,6 +3482,42 @@ func testScrapeLoopAppendSampleLimit(t *testing.T, appV2 bool) {
 	require.Equal(t, 9, total)
 	require.Equal(t, 6, added)
 	require.Equal(t, 1, seriesAdded)
+}
+
+func TestScrapeLoopAppendStagedDroppedSeries(t *testing.T) {
+	foreachAppendable(t, func(t *testing.T, appV2 bool) {
+		sl, _ := newTestScrapeLoop(t, withAppendable(teststorage.NewAppendable(), appV2), func(sl *scrapeLoop) {
+			sl.sampleMutator = func(l labels.Labels) labels.Labels {
+				if l.Has("drop") {
+					return labels.EmptyLabels()
+				}
+				return l
+			}
+		})
+
+		// A cold drop validates its suffix before entering the dropped cache.
+		app := sl.appender()
+		_, _, _, err := app.append([]byte("dropped{drop=\"yes\"} invalid\n"), "text/plain", time.Time{})
+		require.Error(t, err)
+		require.NoError(t, app.Rollback())
+		require.False(t, sl.cache.getDropped([]byte(`dropped{drop="yes"}`)))
+
+		// A valid cold drop seeds the cache.
+		app = sl.appender()
+		total, added, _, err := app.append([]byte("dropped{drop=\"yes\"} 1\n"), "text/plain", time.Time{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.Equal(t, 1, total)
+		require.Zero(t, added)
+
+		// A warm drop skips its malformed suffix and parsing continues.
+		app = sl.appender()
+		total, added, _, err = app.append([]byte("dropped{drop=\"yes\"} invalid\nkept 2\n"), "text/plain", time.Time{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.Equal(t, 2, total)
+		require.Equal(t, 1, added)
+	})
 }
 
 func TestScrapeLoop_HistogramBucketLimit(t *testing.T) {
