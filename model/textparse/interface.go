@@ -188,7 +188,7 @@ func New(b []byte, contentType string, st *labels.SymbolTable, opts ParserOption
 			st,
 		), err
 	case "text/plain":
-		baseParser = NewPromParser(b, st, opts.EnableTypeAndUnitLabels)
+		baseParser = NewIterativePromParser(b, st, opts.EnableTypeAndUnitLabels)
 	default:
 		return nil, err
 	}

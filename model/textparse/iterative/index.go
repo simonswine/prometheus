@@ -19,7 +19,7 @@ import (
 
 // structuralIndex stores one bit per input byte. Keeping the index separate
 // from the grammar parser allows architecture-specific scanners to replace
-// buildStructuralIndex without changing parsing code.
+// index construction without changing parsing code.
 type structuralIndex struct {
 	structural []uint64
 }
@@ -32,16 +32,25 @@ func (idx *structuralIndex) reset(b []byte) {
 		idx.structural = idx.structural[:words]
 	}
 
-	for base := 0; base < len(b); base += 64 {
-		end := min(base+64, len(b))
-		var mask uint64
-		for pos := base; pos < end; pos++ {
-			if structuralTable[b[pos]] {
-				mask |= uint64(1) << (pos - base)
-			}
-		}
-		idx.structural[base/64] = mask
+	fullBlocks := len(b) / 64
+	if fullBlocks > 0 {
+		scanStructuralBlocks(b[:fullBlocks*64], idx.structural[:fullBlocks])
 	}
+	if tail := b[fullBlocks*64:]; len(tail) > 0 {
+		idx.structural[fullBlocks] = scanStructuralBlock64Scalar(tail)
+	}
+}
+
+// scanStructuralBlock64Scalar returns one bit per structural byte in b.
+// The input must contain at most 64 bytes.
+func scanStructuralBlock64Scalar(b []byte) uint64 {
+	var mask uint64
+	for pos, c := range b {
+		if structuralTable[c] {
+			mask |= uint64(1) << pos
+		}
+	}
+	return mask
 }
 
 var structuralTable = [256]bool{

@@ -39,7 +39,7 @@ func TestNewParser(t *testing.T) {
 
 	requirePromParser := func(t *testing.T, p Parser) {
 		require.NotNil(t, p)
-		_, ok := p.(*PromParser)
+		_, ok := p.(*IterativePromParser)
 		require.True(t, ok)
 	}
 
